@@ -1,3 +1,5 @@
 /.tools/
 /bin/
 /obj/
+/ExplorerExtension/Publish/
+/ExplorerExtension/build.ps1

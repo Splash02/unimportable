@@ -9,6 +9,7 @@ using Arcade.UI.MenuStates;
 using Arcade.UI.SongSelect;
 using BepInEx;
 using BepInEx.Configuration;
+using Rhythm;
 using HarmonyLib;
 using UnityEngine;
 
@@ -18,19 +19,17 @@ namespace Unimportable;
 public sealed class Plugin : BaseUnityPlugin
 {
     public const string Id = "splash02.unimportable";
-    public const string Version = "1.0.0";
+    public const string Version = "1.2.0";
 
     private readonly ConcurrentQueue<string[]> drops = new();
     private readonly ConcurrentQueue<string> errors = new();
-    private readonly Queue<(string Path, bool Delete, bool DeleteVideos)> pending = new();
     private readonly CancellationTokenSource cancellation = new();
     private ConfigEntry<bool> deleteSource = null!;
     private ConfigEntry<bool> deleteVideos = null!;
+    private ConfigEntry<bool> selectImportedSong = null!;
     private FileDrop? fileDrop;
     private Harmony? patches;
-    private Task<ArchiveImport>? preparation;
-    private Task<string?>? finishing;
-    private (string Path, bool Delete, bool DeleteVideos) active;
+    private Task<List<string>>? importing;
     private string songs = string.Empty;
     private bool hookFailed;
 
@@ -38,7 +37,8 @@ public sealed class Plugin : BaseUnityPlugin
     {
         Dependencies.Initialize();
         deleteSource = Config.Bind("Import", "DeleteSourceArchive", true, "Delete the dropped source archive after a successful import");
-        deleteVideos = Config.Bind("Import", "DeleteVideoFiles", false, "Remove all MP4 and WebM files from imported song folders, including subfolders, to save disk space");
+        deleteVideos = Config.Bind("Import", "DeleteVideoFiles", false, "Skip MP4 and WebM files when importing songs");
+        selectImportedSong = Config.Bind("Import", "SelectImportedSong", true, "Select the first imported song in the Arcade menu after each drop");
         songs = Path.Combine(Application.persistentDataPath, "CustomSongs");
         patches = new Harmony(Id);
         patches.PatchAll(typeof(Plugin).Assembly);
@@ -81,178 +81,105 @@ public sealed class Plugin : BaseUnityPlugin
             Logger.LogWarning("cannot read dropped files: " + error);
         }
 
-        while (drops.TryDequeue(out var files))
+        if (!ready || importing is { IsCompleted: false })
+            return;
+
+        if (importing != null)
         {
-            if (!ready)
-            {
-                continue;
-            }
-
-            foreach (var path in files)
-            {
-                pending.Enqueue((path, deleteSource.Value, deleteVideos.Value));
-            }
-        }
-
-        if (finishing != null)
-        {
-            if (!finishing.IsCompleted)
-            {
-                return;
-            }
-
             try
             {
-                var warning = finishing.GetAwaiter().GetResult();
-                if (warning != null)
+                var imported = importing.GetAwaiter().GetResult();
+                if (imported.Count > 0)
                 {
-                    Logger.LogWarning(warning);
+                    Logger.LogInfo("imported " + imported.Count + " songs");
+                    var database = ArcadeSongDatabase.Instance;
+                    database.LoadDatabase();
+                    database.RefreshSongList();
+                    if (selectImportedSong.Value)
+                        SelectImportedSong(database, imported);
                 }
             }
             catch (Exception failure)
             {
-                Logger.LogWarning("cannot clean up import: " + failure.Message);
+                Logger.LogWarning("cannot finish import: " + failure.Message);
             }
-
-            finishing = null;
+            importing = null;
         }
 
-        if (preparation != null && preparation.IsCompleted)
-        {
-            if (!ready)
-            {
-                return;
-            }
+        if (!drops.TryDequeue(out var files))
+            return;
 
-            CompleteImport();
-        }
-
-        if (ready && preparation == null && finishing == null && pending.Count > 0)
-        {
-            active = pending.Dequeue();
-            var source = active.Path;
-            var removeVideos = active.DeleteVideos;
-            var token = cancellation.Token;
-            Logger.LogInfo("importing " + Path.GetFileName(source));
-            preparation = Task.Run(() => ArchiveImport.Prepare(source, songs, removeVideos, token), token);
-        }
+        var delete = deleteSource.Value;
+        var skipVideos = deleteVideos.Value;
+        var token = cancellation.Token;
+        importing = Task.Run(() => ImportDrop(files, delete, skipVideos, token), token);
     }
 
-    private void CompleteImport()
+    private List<string> ImportDrop(string[] files, bool delete, bool skipVideos, CancellationToken token)
     {
-        ArchiveImport? import = null;
-        try
+        var imported = new List<string>();
+        foreach (var path in files)
         {
-            import = preparation!.GetAwaiter().GetResult();
-            SongImport.Validate(import);
-            import.Commit(songs);
-            SongImport.Reload();
-            SongImport.Verify(import);
-            SongImport.Select(import);
-            Logger.LogInfo("imported " + import.Folders.Length + " songs");
-            var completed = import;
-            var removeSource = active.Delete;
-            finishing = Task.Run(() => FinishImport(completed, removeSource));
-        }
-        catch (Exception error)
-        {
-            Logger.LogWarning("cannot import " + Path.GetFileName(active.Path) + ": " + error.Message);
-            if (import != null)
+            token.ThrowIfCancellationRequested();
+            Logger.LogInfo("importing " + Path.GetFileName(path));
+            try
             {
-                var restored = false;
-                try
-                {
-                    var committed = import.InstalledFolders.Any();
-                    import.Rollback();
-                    restored = true;
-                    if (committed)
-                    {
-                        SongImport.Reload();
-                    }
-                }
-                catch (Exception rollbackError)
-                {
-                    Logger.LogError("cannot restore import: " + rollbackError.Message);
-                }
-                finally
-                {
-                    if (restored)
-                    {
-                        try
-                        {
-                            import.Dispose();
-                        }
-                        catch (Exception cleanupError)
-                        {
-                            Logger.LogWarning("cannot clean up import: " + cleanupError.Message);
-                        }
-                    }
-                }
+                imported.AddRange(SongImport.Import(path, songs, skipVideos, token));
             }
+            catch (Exception failure) when (failure is not OperationCanceledException)
+            {
+                Logger.LogWarning("cannot import " + Path.GetFileName(path) + ": " + failure.Message);
+                continue;
+            }
+            if (!delete)
+                continue;
+            try { File.Delete(path); }
+            catch (Exception error) { Logger.LogWarning("source archive kept: " + error.Message); }
         }
-        finally
-        {
-            preparation = null;
-        }
+        return imported;
     }
 
-    private static string? FinishImport(ArchiveImport import, bool removeSource)
+    private static void SelectImportedSong(ArcadeSongDatabase database, List<string> imported)
     {
-        using (import)
-        {
-            if (removeSource)
-            {
-                try
-                {
-                    import.DeleteSource();
-                }
-                catch (Exception error)
-                {
-                    return "source archive kept: " + error.Message;
-                }
-            }
-        }
+        var songsByFolder = database.SongDatabase.Values
+            .Where(item => item.CustomSong && !string.IsNullOrEmpty(item.Song.CustomPath))
+            .ToLookup(item => Path.GetFullPath(item.Song.CustomPath), StringComparer.OrdinalIgnoreCase);
+        var matches = imported.Select(folder => songsByFolder[folder]).FirstOrDefault(group => group.Any());
+        if (matches == null)
+            return;
 
-        return null;
+        var target = matches.FirstOrDefault(item => item.BeatmapInfo.difficulty == ArcadeSongDatabase.SelectedDifficulty)
+            ?? matches.First();
+        if (target.BeatmapInfo.difficulty != ArcadeSongDatabase.SelectedDifficulty)
+            database.SetDifficulty(target.BeatmapInfo.difficulty);
+        if (database.IndexOfSong(target.Song) < 0)
+            database.SetCategory(target.Song.Category);
+
+        var index = database.IndexOfSong(target.Song);
+        if (index >= 0)
+            ArcadeSongList.Instance.SetSelectedSongIndex(index);
     }
 
     private void OnDestroy()
     {
         fileDrop?.Dispose();
         cancellation.Cancel();
-        if (preparation != null)
-        {
-            preparation.ContinueWith(task =>
-            {
-                if (task.Status == TaskStatus.RanToCompletion)
-                {
-                    try
-                    {
-                        task.Result.Dispose();
-                    }
-                    catch (Exception error)
-                    {
-                        Logger.LogWarning("cannot clean up import: " + error.Message);
-                    }
-                }
-                else if (task.IsFaulted)
-                {
-                    _ = task.Exception;
-                }
-            }, TaskScheduler.Default);
-        }
-
-        if (finishing != null)
-        {
-            finishing.ContinueWith(task =>
-            {
-                if (task.IsFaulted)
-                {
-                    _ = task.Exception;
-                }
-            }, TaskScheduler.Default);
-        }
-
         patches?.UnpatchSelf();
+    }
+
+    [HarmonyPatch(typeof(ArcadeSongDatabase), nameof(ArcadeSongDatabase.LoadDatabase))]
+    private static class CustomSongsPatch
+    {
+        private static void Prefix(ArcadeSongDatabase __instance, ref bool ____loadCustomSongs, BeatmapIndex.Category ___customCategory)
+        {
+            if (Directory.Exists(Path.Combine(Application.persistentDataPath, "CustomSongs")))
+            {
+                ____loadCustomSongs = true;
+                if (!__instance.SelectableCategories.Contains(___customCategory))
+                {
+                    __instance.SelectableCategories.Add(___customCategory);
+                }
+            }
+        }
     }
 }

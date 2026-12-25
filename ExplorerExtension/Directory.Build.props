@@ -1,0 +1,7 @@
+<Project>
+  <PropertyGroup>
+    <WorkRoot>$(MSBuildThisFileDirectory)..\obj\ExplorerExtension\</WorkRoot>
+    <BaseIntermediateOutputPath>$(WorkRoot)$(MSBuildProjectName)\obj\</BaseIntermediateOutputPath>
+    <BaseOutputPath>$(WorkRoot)$(MSBuildProjectName)\bin\</BaseOutputPath>
+  </PropertyGroup>
+</Project>

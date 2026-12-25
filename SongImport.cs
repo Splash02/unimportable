@@ -2,238 +2,233 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using Arcade.UI;
-using Arcade.UI.SongSelect;
-using BepInEx.Bootstrap;
-using HarmonyLib;
-using Rhythm;
-using UnityEngine;
+using System.Runtime.InteropServices;
+using System.Threading;
+using SharpCompress.Archives;
+using SharpCompress.Readers;
+using SharpCompress.Common;
 
 namespace Unimportable;
 
 internal static class SongImport
 {
-    private static readonly System.Reflection.FieldInfo Current = AccessTools.Field(typeof(ArcadeBGMManager), "currentItem");
-    private static readonly System.Reflection.FieldInfo Pending = AccessTools.Field(typeof(ArcadeBGMManager), "itemToPlay");
-    private static readonly System.Reflection.FieldInfo CurrentSong = AccessTools.Field(typeof(ArcadeBGMManager), "<CurrentSong>k__BackingField");
+    internal static readonly string[] Extensions = { ".zip", ".rar", ".7z", ".tar", ".tar.gz", ".tgz" };
+    internal const string NoMap = "This is not a beatmap.";
+    private static readonly char[] Invalid = Path.GetInvalidFileNameChars();
 
-    internal static void Validate(ArchiveImport import)
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateDirectoryW(string path, IntPtr security);
+
+    internal static string[] Import(string source, string songs, bool removeVideos, CancellationToken token)
     {
-        var beatnet = Chainloader.PluginInfos.ContainsKey("splash02.beatnet");
-        var slots = BeatmapIndex.defaultIndex.Difficulties;
-        foreach (var folder in import.Folders)
+        token.ThrowIfCancellationRequested();
+        source = Path.GetFullPath(source);
+        songs = Path.GetFullPath(songs);
+        var extension = Extensions.FirstOrDefault(ext => source.EndsWith(ext, StringComparison.OrdinalIgnoreCase));
+        if (extension == null || (File.GetAttributes(source) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
+            throw new InvalidDataException("Not a supported archive.");
+
+        CheckParents(songs);
+        Directory.CreateDirectory(songs);
+        var work = CreateWorkspace(Path.GetDirectoryName(songs)!);
+        try
         {
-            var used = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var path in ArchiveImport.GetCharts(folder))
+            var files = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var roots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            using (var input = File.OpenRead(source))
             {
-                var original = File.ReadAllText(path);
-                var text = original.Replace("\r\n", "\n").Replace('\r', '\n').Replace("\n", Environment.NewLine);
-                var chart = BeatmapParser.ParseBeatmap(text, BeatmapParserEngine.SectionTypes.Everything);
-                try
+                if (input.Length == 0 || input.Length > 2_147_483_648)
+                    throw new InvalidDataException("Archive is empty or larger than 2 GiB.");
+
+                var info = ArchiveFactory.GetArchiveInformation(input);
+                input.Position = 0;
+                using var archive = info?.SupportsRandomAccess == true ? ArchiveFactory.OpenArchive(input) : null;
+                var options = ExtractionOptions.SafeExtract;
+                if (archive != null && !archive.IsSolid && archive.Type != ArchiveType.SevenZip)
                 {
-                    if (chart == null || string.IsNullOrWhiteSpace(chart.metadata.title)
-                        || chart.hitObjects.Count == 0 || chart.timingPoints.Count == 0)
-                    {
-                        throw new InvalidDataException("invalid beatmap: " + Path.GetFileName(path));
-                    }
-
-                    var slot = ResolveSlot(path, chart.metadata.version, slots);
-                    if (slot == null || !BeatmapIndex.defaultIndex.DifficultyIsSelectable(slot))
-                    {
-                        throw new InvalidDataException("unknown beatmap difficulty: " + Path.GetFileName(path));
-                    }
-
-                    if (!used.Add(slot))
-                    {
-                        throw new InvalidDataException("duplicate difficulty: " + slot.ToLowerInvariant());
-                    }
-
-                    if (text != original)
-                    {
-                        File.WriteAllText(path, text);
-                    }
-
-                    if (!beatnet)
-                    {
-                        var target = Path.Combine(folder, slot + ".txt");
-                        if (!path.Equals(target, StringComparison.OrdinalIgnoreCase))
-                        {
-                            File.Move(path, target);
-                        }
-                    }
+                    foreach (var entry in archive.Entries)
+                        Extract(entry, file => entry.WriteToFile(file, options));
                 }
-                finally
+                else
                 {
-                    if (chart != null)
-                    {
-                        UnityEngine.Object.Destroy(chart);
-                    }
+                    using var reader = archive?.ExtractAllEntries() ?? ReaderFactory.OpenReader(input);
+                    while (reader.MoveToNextEntry())
+                        Extract(reader.Entry, file => reader.WriteEntryToFile(file, options));
                 }
-            }
 
-            if (!beatnet)
-            {
-                var charts = new HashSet<string>(ArchiveImport.GetCharts(folder), StringComparer.OrdinalIgnoreCase);
-                foreach (var path in Directory.EnumerateFiles(folder).Where(path => Path.GetExtension(path).Equals(".txt", StringComparison.OrdinalIgnoreCase)))
+                void Extract(IEntry entry, Action<string> write)
                 {
-                    if (!charts.Contains(path))
-                    {
-                        File.Move(path, path + ".asset");
-                    }
+                    token.ThrowIfCancellationRequested();
+                    if (entry.LinkTarget != null)
+                        throw new InvalidDataException("Archive links are not supported.");
+                    if (entry.IsDirectory)
+                        return;
+
+                    var name = EntryName(entry.Key ?? string.Empty);
+                    var separator = name.LastIndexOf('\\');
+                    var ext = Path.GetExtension(name.Substring(separator + 1)).ToLowerInvariant();
+                    if (name.Length == 0 || removeVideos && (ext == ".mp4" || ext == ".webm"))
+                        return;
+                    var file = Path.Combine(work, files.Count.ToString());
+                    if (!files.TryAdd(name, file))
+                        throw new InvalidDataException("Duplicate archive entry: " + name);
+                    write(file);
+
+                    if ((ext == ".txt" || ext == ".osu") && File.ReadLines(file).Any(line => line.Trim() == "[Metadata]"))
+                        roots.Add(separator < 0 ? "" : name.Substring(0, separator));
                 }
             }
+
+            if (roots.Count == 0)
+                throw new InvalidDataException(NoMap);
+
+            var title = Path.GetFileName(source);
+            return Install(files, roots, title.Substring(0, title.Length - extension.Length), work, songs, token);
+        }
+        finally
+        {
+            Directory.Delete(work, true);
         }
     }
 
-    private static string? ResolveSlot(string path, string? version, string[] slots)
+    private static string CreateWorkspace(string parent)
     {
-        var name = Path.GetFileNameWithoutExtension(path);
-        var start = name.LastIndexOf('[');
-        if (start >= 0 && name.EndsWith("]", StringComparison.Ordinal))
+        for (var index = 0; ; index++)
         {
-            var label = name.Substring(start + 1, name.Length - start - 2).Trim();
-            if (label.Length > 0)
-            {
-                return FindSlot(label, slots);
-            }
-        }
-
-        return slots.FirstOrDefault(slot => name.IndexOf(slot, StringComparison.OrdinalIgnoreCase) >= 0)
-            ?? FindSlot(version?.Trim(), slots);
-    }
-
-    private static string? FindSlot(string? label, string[] slots)
-    {
-        if (string.IsNullOrEmpty(label))
-        {
-            return null;
-        }
-
-        if (label!.Equals("Expert", StringComparison.OrdinalIgnoreCase))
-        {
-            label = "Hard";
-        }
-
-        return slots.FirstOrDefault(slot => slot.Equals(label, StringComparison.OrdinalIgnoreCase))
-            ?? slots.FirstOrDefault(slot => slot == "Star");
-    }
-
-    internal static void Reload()
-    {
-        if (Chainloader.PluginInfos.TryGetValue("splash02.beatnet", out var beatnet))
-        {
-            var loader = beatnet.Instance.GetType().Assembly.GetType("BEATNET.CustomSongLoader");
-            var reload = loader == null ? null : AccessTools.Method(loader, "Reload");
-            if (reload != null)
-            {
-                reload.Invoke(null, null);
-                return;
-            }
-        }
-
-        var database = ArcadeSongDatabase.Instance;
-        if (database == null)
-        {
-            throw new InvalidOperationException("arcade song database is unavailable");
-        }
-
-        var previous = database.SongDatabase.Values.Select(item => item.Beatmap).Distinct().ToArray();
-        var manager = ArcadeBGMManager.Instance;
-        var current = manager != null ? Current.GetValue(manager) as ArcadeSongDatabase.BeatmapItem : null;
-        var pending = manager != null ? Pending.GetValue(manager) as ArcadeSongDatabase.BeatmapItem : null;
-        database.LoadDatabase();
-        var retained = new HashSet<Beatmap>(database.SongDatabase.Values.Select(item => item.Beatmap));
-        if (manager != null)
-        {
-            if (current != null)
-            {
-                var replacement = database.GetBeatmapItemByPath(current.Path) ?? current;
-                Current.SetValue(manager, replacement);
-                CurrentSong.SetValue(null, replacement);
-                retained.Add(replacement.Beatmap);
-            }
-
-            if (pending != null)
-            {
-                var replacement = database.GetBeatmapItemByPath(pending.Path) ?? pending;
-                Pending.SetValue(manager, replacement);
-                retained.Add(replacement.Beatmap);
-            }
-        }
-
-        database.RefreshSongList();
-        foreach (var chart in previous)
-        {
-            if (!retained.Contains(chart))
-            {
-                UnityEngine.Object.Destroy(chart);
-            }
+            var path = Path.Combine(parent, index == 0 ? ".u" : ".u" + index);
+            if (CreateDirectoryW(path, IntPtr.Zero))
+                return path;
+            var error = Marshal.GetLastWin32Error();
+            if (error != 183 && error != 80)
+                throw new IOException("Cannot create the import folder.", new System.ComponentModel.Win32Exception(error));
         }
     }
 
-    internal static void Verify(ArchiveImport import)
+    private static string EntryName(string key)
     {
-        var database = ArcadeSongDatabase.Instance;
-        if (database == null)
+        var path = key.Replace('/', '\\');
+        if (path.StartsWith("\\", StringComparison.Ordinal) || path.Contains(':'))
+            throw new InvalidDataException("Unsafe archive path.");
+        var parts = path.Split('\\').Where(p => p.Length != 0 && p != ".").ToArray();
+        foreach (var part in parts)
         {
-            throw new InvalidOperationException("arcade song database is unavailable");
+            if (part.IndexOfAny(Invalid) >= 0 || part.TrimEnd(' ', '.') != part || IsDevice(part))
+                throw new InvalidDataException("Unsafe archive path.");
+            if (part.Equals("__MACOSX", StringComparison.OrdinalIgnoreCase))
+                return "";
         }
+        return string.Join("\\", parts);
+    }
 
-        foreach (var folder in import.InstalledFolders)
+    private static bool IsDevice(string name)
+    {
+        var stem = name.Split('.')[0].TrimEnd().ToUpperInvariant();
+        return stem is "CON" or "NUL" or "PRN" or "AUX" or "CONIN$" or "CONOUT$" ||
+            stem.Length == 4 && (stem.StartsWith("COM") || stem.StartsWith("LPT")) && "0123456789¹²³".Contains(stem[3]);
+    }
+
+    internal static void CheckParents(string path)
+    {
+        for (var folder = new DirectoryInfo(path); folder != null; folder = folder.Parent)
+            if (folder.Exists && (folder.Attributes & FileAttributes.ReparsePoint) != 0)
+                throw new IOException("The destination uses a link.");
+    }
+
+    private static string[] Install(Dictionary<string, string> files, HashSet<string> roots, string title,
+        string work, string songs, CancellationToken token)
+    {
+        var groups = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var name in files.Keys)
         {
-            var count = database.SongDatabase.Values.Count(item => item.CustomSong
-                && Path.GetFullPath(item.Song.CustomPath).Equals(Path.GetFullPath(folder), StringComparison.OrdinalIgnoreCase));
-            if (count != ArchiveImport.GetCharts(folder).Length)
+            var root = "";
+            if (!roots.Contains(root))
             {
-                throw new InvalidDataException("game could not load all imported beatmaps");
+                var split = name.IndexOf('\\');
+                while (split >= 0 && !roots.Contains(name.Substring(0, split)))
+                    split = name.IndexOf('\\', split + 1);
+                if (split < 0)
+                    continue;
+                root = name.Substring(0, split);
             }
-        }
-    }
-
-    internal static void Select(ArchiveImport import)
-    {
-        var database = ArcadeSongDatabase.Instance;
-        var list = ArcadeSongList.Instance;
-        if (database == null || list == null)
-        {
-            throw new InvalidOperationException("arcade song list is unavailable");
+            if (!groups.TryGetValue(root, out var group))
+                groups[root] = group = new List<string>();
+            group.Add(name);
         }
 
-        var folder = import.InstalledFolders.First();
-        var song = database.SongDatabase.Values.Where(item => item.CustomSong
-                && Path.GetFullPath(item.Song.CustomPath).Equals(Path.GetFullPath(folder), StringComparison.OrdinalIgnoreCase))
-            .OrderByDescending(item => item.BeatmapInfo.difficulty == ArcadeSongDatabase.SelectedDifficulty)
-            .ThenBy(item => Array.IndexOf(database.BeatmapIndex.Difficulties, item.BeatmapInfo.difficulty))
-            .FirstOrDefault();
-        if (song == null)
+        var installed = new List<string>();
+        var stage = Path.Combine(work, "s");
+        try
         {
-            throw new InvalidOperationException("imported song is unavailable");
-        }
-
-        database.SetDifficulty(song.BeatmapInfo.difficulty);
-        database.SetCategory(song.Song.Category);
-        var index = database.IndexOfSong(song.Song);
-        if (index < 0)
-        {
-            throw new InvalidOperationException("imported song is missing from the song list");
-        }
-
-        list.SetSelectedSongIndex(index);
-    }
-
-    [HarmonyPatch(typeof(ArcadeSongDatabase), nameof(ArcadeSongDatabase.LoadDatabase))]
-    private static class CustomSongsPatch
-    {
-        private static void Prefix(ArcadeSongDatabase __instance, ref bool ____loadCustomSongs, BeatmapIndex.Category ___customCategory)
-        {
-            if (Directory.Exists(Path.Combine(Application.persistentDataPath, "CustomSongs")))
+            foreach (var group in groups)
             {
-                ____loadCustomSongs = true;
-                if (!__instance.SelectableCategories.Contains(___customCategory))
+                var root = group.Key;
+                var longest = "";
+                foreach (var key in group.Value)
                 {
-                    __instance.SelectableCategories.Add(___customCategory);
+                    token.ThrowIfCancellationRequested();
+                    var relative = root.Length == 0 ? key : key.Substring(root.Length + 1);
+                    var target = Path.Combine(stage, relative);
+                    Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                    File.Move(files[key], target);
+                    if (relative.Length > longest.Length)
+                        longest = relative;
                 }
+
+                var name = root.Length == 0 ? title : root.Substring(root.LastIndexOf('\\') + 1);
+                installed.Add(MoveSong(stage, songs, name, longest));
             }
+            return installed.ToArray();
+        }
+        catch
+        {
+            for (var i = 0; i < installed.Count; i++)
+                Directory.Move(installed[i], Path.Combine(work, "undo" + i));
+            throw;
+        }
+    }
+
+    private static string MoveSong(string stage, string songs, string name, string longest)
+    {
+        if (string.IsNullOrWhiteSpace(name) || name.TrimEnd('.', ' ') != name)
+            throw new InvalidDataException("Invalid song folder name.");
+
+        var limit = 255;
+        for (var index = 1; ; index++)
+        {
+            var suffix = index == 1 ? "" : " (" + index + ")";
+            var length = Math.Min(name.Length, limit - suffix.Length);
+            if (length > 0 && char.IsHighSurrogate(name[length - 1]))
+                length--;
+            if (length <= 0)
+                throw new PathTooLongException("The song files exceed the Windows path limit.");
+
+            var stem = name.Substring(0, length).TrimEnd('.', ' ');
+            if (stem.Length == 0 || IsDevice(stem + suffix))
+                throw new PathTooLongException("The song folder name does not fit.");
+            var target = Path.Combine(songs, stem + suffix);
+            if (Directory.Exists(target) || File.Exists(target))
+                continue;
+            try
+            {
+                Directory.Move(stage, target);
+            }
+            catch (IOException) when (Directory.Exists(target) || File.Exists(target))
+            {
+                continue;
+            }
+            catch (IOException ex) when (target.Length > 247 && (ex is PathTooLongException || ex is DirectoryNotFoundException))
+            {
+                limit = 247 - songs.Length - 1;
+                index = 0;
+                continue;
+            }
+            var file = Path.Combine(target, longest);
+            if (file.Length <= 259 || File.Exists(file))
+                return target;
+
+            Directory.Move(target, stage);
+            limit = 259 - songs.Length - longest.Length - 2;
+            index = 0;
         }
     }
 }

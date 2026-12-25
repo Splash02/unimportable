@@ -1,0 +1,74 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <OutputType>WinExe</OutputType>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <DebugType>embedded</DebugType>
+    <AssemblyName>unimportable</AssemblyName>
+    <RootNamespace>Unimportable</RootNamespace>
+    <Version>1.2.0</Version>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <Product>unimportable</Product>
+    <AssemblyTitle>unimportable</AssemblyTitle>
+    <Description>unimportable by Splash! — Import UNBEATABLE beatmaps from File Explorer.</Description>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Authors>Splash!</Authors>
+    <Company>Splash!</Company>
+    <Copyright>Copyright © 2026 Splash!</Copyright>
+    <PublishDir>$(MSBuildProjectDirectory)\Publish\</PublishDir>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AppIcon Condition="'$(AppIcon)' == '' and Exists('unimportableIcon.ico')">unimportableIcon.ico</AppIcon>
+    <AppIcon Condition="'$(AppIcon)' == '' and Exists('unimportable.ico')">unimportable.ico</AppIcon>
+    <ApplicationIcon>$(AppIcon)</ApplicationIcon>
+    <SetupIcon Condition="'$(SetupIcon)' == '' and Exists('setupIcon.ico')">setupIcon.ico</SetupIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Checks" />
+    <Compile Remove="tests/**/*.cs;SetupLauncher.cs" />
+    <PackageReference Include="SharpCompress" Version="0.50.4" />
+    <EmbeddedResource Include="../fonts/LondrinaSolid-Black.ttf;../fonts/LondrinaSolid-Regular.ttf">
+      <LogicalName>Fonts.%(Filename)%(Extension)</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="$(WorkRoot)native\ExplorerCommand.dll;$(WorkRoot)native\ContextMenu.msix;$(WorkRoot)native\Package\AppxManifest.xml;$(WorkRoot)native\Package\Logo.png">
+      <LogicalName>%(Filename)%(Extension)</LogicalName>
+    </EmbeddedResource>
+  </ItemGroup>
+  <Target Name="PackageSetup" AfterTargets="Publish">
+    <PropertyGroup>
+      <FrameworkDir>$(SystemRoot)\Microsoft.NET\Framework64\v4.0.30319</FrameworkDir>
+      <SetupExe>$(IntermediateOutputPath)unimportable-setup.exe</SetupExe>
+    </PropertyGroup>
+    <ItemGroup>
+      <SetupResource Include="$(PublishDir)unimportable.exe" LogicalName="unimportable.exe" />
+      <SetupAttribute Include="@(AssemblyAttribute)" Condition="$([System.String]::Copy('%(AssemblyAttribute.Identity)').StartsWith('System.Reflection.'))" />
+    </ItemGroup>
+    <WriteCodeFragment Language="C#" AssemblyAttributes="@(SetupAttribute)" OutputFile="$(IntermediateOutputPath)SetupInfo.cs" />
+    <Csc Sources="SetupLauncher.cs;$(IntermediateOutputPath)SetupInfo.cs" TargetType="winexe"
+         OutputAssembly="$(SetupExe)" Win32Icon="$(SetupIcon)" Resources="@(SetupResource)"
+         References="$(FrameworkDir)\mscorlib.dll;$(FrameworkDir)\System.dll;$(FrameworkDir)\System.Windows.Forms.dll"
+         NoStandardLib="true" NoConfig="true" Optimize="true" Platform="x64" />
+    <Copy SourceFiles="$(SetupExe)" DestinationFolder="$(PublishDir)" />
+    <Delete Files="@(SetupResource)" />
+  </Target>
+  <Target Name="SetWindowsOriginalFilename" BeforeTargets="CoreCompile" Condition="'$(DesignTimeBuild)' != 'true'">
+    <ItemGroup>
+      <ManagedAssemblyPath Include="@(IntermediateAssembly)" />
+      <IntermediateAssembly Remove="@(IntermediateAssembly)" />
+      <IntermediateAssembly Include="$(IntermediateOutputPath)$(AssemblyName).exe" />
+    </ItemGroup>
+  </Target>
+  <Target Name="RestoreManagedAssemblyPath" AfterTargets="CoreCompile" Condition="'@(ManagedAssemblyPath)' != ''">
+    <Copy SourceFiles="@(IntermediateAssembly)" DestinationFiles="@(ManagedAssemblyPath)" SkipUnchangedFiles="true" />
+    <ItemGroup>
+      <FileWrites Include="@(IntermediateAssembly)" />
+      <IntermediateAssembly Remove="@(IntermediateAssembly)" />
+      <IntermediateAssembly Include="@(ManagedAssemblyPath)" />
+    </ItemGroup>
+  </Target>
+</Project>
