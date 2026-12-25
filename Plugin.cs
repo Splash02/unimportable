@@ -19,7 +19,7 @@ namespace Unimportable;
 public sealed class Plugin : BaseUnityPlugin
 {
     public const string Id = "splash02.unimportable";
-    public const string Version = "1.2.0";
+    public const string Version = "1.2.1";
 
     private readonly ConcurrentQueue<string[]> drops = new();
     private readonly ConcurrentQueue<string> errors = new();

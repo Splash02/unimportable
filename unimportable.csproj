@@ -5,7 +5,7 @@
     <Nullable>enable</Nullable>
     <Authors>Splash!</Authors>
     <Company>Splash!</Company>
-    <Version>1.2.0</Version>
+    <Version>1.2.1</Version>
     <AssemblyName>unimportable</AssemblyName>
     <RootNamespace>Unimportable</RootNamespace>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>

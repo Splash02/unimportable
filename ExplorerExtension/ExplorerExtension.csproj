@@ -10,7 +10,7 @@
     <DebugType>embedded</DebugType>
     <AssemblyName>unimportable</AssemblyName>
     <RootNamespace>Unimportable</RootNamespace>
-    <Version>1.2.0</Version>
+    <Version>1.2.1</Version>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <Product>unimportable</Product>
     <AssemblyTitle>unimportable</AssemblyTitle>

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Drawing.Drawing2D;
+using System.Runtime.InteropServices;
 using static Unimportable.Poster;
 
 namespace Unimportable;
@@ -398,10 +399,44 @@ internal sealed class AppWindow : Form
         return Notice(heading, string.Join("\r\n\r\n", groups));
     }
 
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    private readonly record struct PropertyKey(Guid Format, uint Id);
+
+    [StructLayout(LayoutKind.Sequential, Size = 24)]
+    private struct PropVariant
+    {
+        public long Type;
+        [MarshalAs(UnmanagedType.LPWStr)] public string? Value;
+    }
+
+    [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IPropertyStore
+    {
+        void GetCount(out uint count);
+        void GetAt(uint index, out PropertyKey key);
+        void GetValue(in PropertyKey key, nint value);
+        [PreserveSig] int SetValue(in PropertyKey key, in PropVariant value);
+    }
+
+    [DllImport("shell32.dll", ExactSpelling = true)]
+    private static extern int SHGetPropertyStoreForWindow(nint window, in Guid iid, out IPropertyStore store);
+
+    private void SetTaskbarId(string? id)
+    {
+        if (SHGetPropertyStoreForWindow(Handle, typeof(IPropertyStore).GUID, out var store) < 0)
+            return;
+        var key = new PropertyKey(new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), 5);
+        var value = id == null ? default : new PropVariant { Type = (long)VarEnum.VT_LPWSTR, Value = id };
+        try { store.SetValue(key, value); }
+        finally { Marshal.ReleaseComObject(store); }
+    }
+
     internal static AppWindow Notice(string title, string message)
     {
         var lines = message.Split('\n').Sum(line => 1 + line.Length / 42);
         var form = new AppWindow("unimportable", title);
+        form.HandleCreated += (_, _) => form.SetTaskbarId("Splash02.unimportable");
+        form.HandleDestroyed += (_, _) => form.SetTaskbarId(null);
         form.Details(message, BodyTop, BodyHeight, lines >= 9);
         form.Single("OK");
         return form;
